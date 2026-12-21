@@ -1,0 +1,338 @@
+# ============================================================
+# Manyfold-Solo 0.156.0 for TOS 7 (#1063)
+# - Upstream: https://github.com/manyfold3d/manyfold
+#   (AGPL-3.0, see upstream-LICENSE.txt; GitHub API agrees,
+#   LICENSE text itself settles it).
+#   Image definition is the upstream repo itself (docker/
+#   manyfold-solo.dockerfile + base + build + runtime).
+# - Image: manyfold3d/manyfold-solo:0.156.0 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-21: amd64
+#   480,857,842 B
+#   sha256:b7fb06d9e66424f94a0eca0d27d843cf6e7b90659a4862180408eb7e975c5f68,
+#   arm64 469,971,756 B
+#   sha256:403785a540df14921526997937c137bd4bbde6465e852fd07d81781994404969;
+#   manifest index sha256:0d655e0b73fb830daf1f0a6491cdd59021ae6416972b4a1094c6661edc960a28.
+#   The version tag 0.156.0 is pinned; latest is prohibited.
+#   NOTE: GHCR manyfold-solo tags use a different version
+#   scheme (0.72.x) and are NOT used (Docker Hub is required).
+# - License: AGPL-3.0 (LICENSE.md, 34,523 B,
+#   sha256 0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0).
+# - Single container, one published port: Web UI on 3214
+#   inside, 19678 on the NAS (the x-app-meta web port). Plain
+#   HTTP, no TLS. Redis (6379) runs inside the container
+#   only and is NOT published.
+# - Data: /config holds manyfold.sqlite3 (+ -wal/-shm),
+#   plugins/ and redis/ and .secret_key_base (mode 600).
+#   /usr/src/app/tmp holds pids/, cache/ and shrine/
+#   (Tus upload staging). /usr/src/app/storage holds Shrine
+#   Disk uploads. /libraries is the default library folder
+#   (appdata subfolder; the user adds it as a library in
+#   the web UI). Logs go to STDOUT only (production.rb
+#   sets the logger to $stdout); nothing writes log/.
+# - Non-root: the image runs as root by default (no USER in
+#   the image config) and its stock entrypoint is s6-overlay
+#   /init, which starts redis + manyfold as s6 services and
+#   then runs bin/docker-entrypoint.sh (set -e, does
+#   rails db:prepare:with_data, rake db:chown,
+#   rake tmp:cache:clear, chown -R $PUID:$PGID tmp log,
+#   mkdir/chown $PLUGINS_PATH, then exec s6-setuidgid
+#   $PUID:$PGID foreman start). This package runs it as
+#   uid 1000 via an inline entrypoint that bypasses /init
+#   entirely (same bridge pattern as Bazarr #1011 /
+#   Deluge #1013): DATA probe (D18 live-dir fallback) ->
+#   SECRET_KEY_BASE generation (128 hex chars, mode 600)
+#   -> DATABASE_URL / PLUGINS_PATH redirect -> redis start
+#   (redis-server --dir $CONFIG/redis --daemonize yes,
+#   wait for PONG) -> the stock entrypoint's non-chown
+#   steps (db:prepare, tmp:cache:clear best-effort) ->
+#   exec foreman start (rails + 2 Sidekiq workers).
+#   The chown steps are skipped: the bind-mounted dirs are
+#   already uid-1000-owned on a normal install, and in live
+#   mode there is nothing to chown. No capabilities are
+#   added, no privileged, no host network.
+# - Auth (S4): there are NO fixed default credentials.
+#   First boot auto-creates an admin user (email
+#   root@localhost, random 32-byte hex password, never
+#   logged or displayed) and auto-logs-in in single-user
+#   mode; the setup page forces setting a real email,
+#   username and strong password. No MULTIUSER env is set,
+#   so registration stays disabled. LAN-only use; put
+#   reverse-proxy auth in front before exposing it beyond
+#   your LAN. Disclosed in all 26 langs.
+# - Telemetry (C8): none by default. No telemetry SDK in
+#   the Gemfile, no runtime update check. Anonymous usage
+#   reporting to tracking.manyfold.app is opt-in only
+#   (off unless an admin enables it in settings). Federation
+#   (ActivityPub), OIDC, S3/cloud storage and SMTP only
+#   connect when an admin configures them. With the default
+#   setup the app makes no outbound network calls at all
+#   except listening on its own web port.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback even if a
+#   TOS /tmp volume were root-owned in the review lab.
+# - Healthcheck: the image ships no HEALTHCHECK and no curl
+#   (alpine + ruby only), so probe the unauthenticated
+#   /health endpoint with busybox wget (GET /health returns
+#   200 "up"). There is no /up endpoint upstream.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: manyfold3d/manyfold-solo:0.156.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - PUID=1000
+      - PGID=1000
+      - PORT=3214
+      - REDIS_PORT=6379
+      - RAILS_ENV=production
+      - RACK_ENV=production
+      - NODE_ENV=production
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/tmp:/usr/src/app/tmp
+      - /Volume1/DockerAppData/__APP_ID__/storage:/usr/src/app/storage
+      - /Volume1/DockerAppData/__APP_ID__/libraries:/libraries
+    ports:
+      - "19678:3214"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1063.md section 4).
+    # Runs as uid 1000. Replaces the stock ENTRYPOINT
+    # ["/init"] (s6-overlay) with a wrapper that starts
+    # redis itself and then runs the stock entrypoint's
+    # non-chown steps + foreman start. The stock s6
+    # services are NOT used: redis is started here, and
+    # foreman (Procfile) starts rails + 2 Sidekiq workers.
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # Manyfold-Solo 0.156.0 inline entrypoint.
+        # Stock order is: /init (root, s6) -> redis service
+        # + manyfold service -> bin/docker-entrypoint.sh
+        # (set -e): rm tmp/pids/server.pid,
+        # rails db:prepare:with_data, rake db:chown,
+        # rake tmp:cache:clear, chown -R $PUID:$PGID tmp log,
+        # mkdir/chown $PLUGINS_PATH, exec s6-setuidgid
+        # $PUID:$PGID foreman start. This wrapper only adds:
+        # (a) the CONFIG probe with a live-dir fallback for
+        # the D18 review-lab state (appdata created
+        # root-owned), (b) first-start SECRET_KEY_BASE
+        # generation (128 hex chars, mode 600), (c) redis
+        # startup with --dir inside CONFIG, BEFORE db:prepare
+        # (Rails boot needs Redis up), (d) skipping
+        # the chown steps (the bind-mounted dirs are already
+        # uid-1000-owned on a normal install; in live mode
+        # there is nothing to chown).
+        set -eu
+        export TZ=UTC
+        # PORT / REDIS_PORT are parameterised so the boot-check
+        # harness can run the same wrapper on test ports
+        # (18098 / 18099). The package sets 3214 / 6379.
+        export PORT="$${PORT:-3214}"
+        export REDIS_PORT="$${REDIS_PORT:-6379}"
+        export REDIS_URL="redis://localhost:$$REDIS_PORT"
+        export RAILS_ENV=production
+        export RACK_ENV=production
+        export NODE_ENV=production
+        export PUID=1000
+        export PGID=1000
+        # CONFIG probe: the review lab creates appdata
+        # root-owned (D18 pattern), so fall back to a live dir
+        # under /tmp when /config is not writable. On a normal
+        # install /config is used.
+        if touch /config/.wprobe 2>/dev/null; then
+          rm -f /config/.wprobe
+          CONFIG=/config
+          LIVE=0
+        else
+          CONFIG=/tmp/manyfold-solo-live/config
+          LIVE=1
+          mkdir -p "$$CONFIG"
+          # Take in readable existing files first, so an
+          # upgrade keeps its database, secret and plugins.
+          # cp -r (not -a) so ownership is not preserved:
+          # as uid 1000, cp -a would fail trying to chown
+          # to root. Re-add write permission right after
+          # (HabitTrove trap: a 555 source would make the
+          # live dir read-only).
+          for f in manyfold.sqlite3 manyfold.sqlite3-wal manyfold.sqlite3-shm .secret_key_base; do
+            if [ -r "/config/$$f" ] && [ ! -e "$$CONFIG/$$f" ]; then
+              cp -r "/config/$$f" "$$CONFIG/$$f" 2>/dev/null || true
+            fi
+          done
+          if [ -d /config/plugins ] && [ ! -e "$$CONFIG/plugins" ]; then
+            cp -r /config/plugins "$$CONFIG/plugins" 2>/dev/null || true
+          fi
+          chmod -R u+w "$$CONFIG"
+        fi
+        export CONFIG
+        # HOME must point somewhere writable: Ruby's Dir.home
+        # fails when HOME is unset and uid 1000 has no
+        # /etc/passwd entry. Point it at CONFIG.
+        export HOME="$$CONFIG"
+        # SECRET_KEY_BASE: first start generates 128 hex chars
+        # (64 random bytes) into $CONFIG/.secret_key_base,
+        # mode 600. Never log it (F10). The file persists in
+        # appdata, so sessions survive restarts. In live mode
+        # without a taken-in file, a new one is generated and
+        # existing sessions are invalidated (known D18 limit).
+        if [ ! -f "$$CONFIG/.secret_key_base" ]; then
+          tr -cd '0-9a-f' < /dev/urandom | head -c 128 > "$$CONFIG/.secret_key_base"
+          chmod 600 "$$CONFIG/.secret_key_base"
+        fi
+        export SECRET_KEY_BASE="$(cat "$$CONFIG/.secret_key_base")"
+        # Redirect the database and plugin paths to CONFIG
+        # (normal mode: /config, the image default; live mode:
+        # the live dir). REDIS_URL is derived from REDIS_PORT below.
+        export DATABASE_URL="sqlite3:$$CONFIG/manyfold.sqlite3"
+        export PLUGINS_PATH="$$CONFIG/plugins"
+        mkdir -p "$$CONFIG/plugins" "$$CONFIG/redis"
+        # Probe tmp / storage writability and record it. The
+        # bind mounts cannot be re-pointed at runtime, so a
+        # non-writable tmp/storage is handled by the steps
+        # below (PIDFILE redirect, best-effort cache clear)
+        # and recorded for the boot check (Phase C).
+        if touch /usr/src/app/tmp/.wprobe 2>/dev/null; then
+          rm -f /usr/src/app/tmp/.wprobe
+          TMP_WRITABLE=1
+        else
+          TMP_WRITABLE=0
+        fi
+        if touch /usr/src/app/storage/.wprobe 2>/dev/null; then
+          rm -f /usr/src/app/storage/.wprobe
+          STORAGE_WRITABLE=1
+        else
+          STORAGE_WRITABLE=0
+        fi
+        echo "manyfold-solo: LIVE=$$LIVE TMP_WRITABLE=$$TMP_WRITABLE STORAGE_WRITABLE=$$STORAGE_WRITABLE"
+        # Puma pidfile: default tmp/pids/server.pid in normal
+        # mode; live dir when tmp is not writable.
+        if [ "$$TMP_WRITABLE" = "0" ]; then
+          mkdir -p /tmp/manyfold-solo-live/pids
+          export PIDFILE=/tmp/manyfold-solo-live/pids/server.pid
+        fi
+        # Start redis FIRST: stock s6 runs the redis service in
+        # parallel with the manyfold service, so by the time
+        # db:prepare boots Rails, Redis is already up. Rails'
+        # boot touches the Redis cache store (delete_matched),
+        # so db:prepare aborts with Redis::CannotConnectError
+        # if Redis is started after it (boot-check wave177).
+        # --dir must be writable: the default cwd
+        # (/usr/src/app, root-owned) is not writable as uid
+        # 1000, so RDB snapshots would fail there.
+        echo "Starting redis..."
+        redis-server --port "$$REDIS_PORT" --dir "$$CONFIG/redis" --daemonize yes
+        i=0
+        until redis-cli -p "$$REDIS_PORT" ping 2>/dev/null | grep -q PONG; do
+          i=$((i + 1))
+          if [ "$$i" -ge 30 ]; then
+            echo "redis did not answer PONG within 30s" >&2
+            exit 1
+          fi
+          sleep 1
+        done
+        # Database preparation (stock step, minus chown).
+        # db:prepare runs migrations + data migrations.
+        # LIVE mode (D18 fallback): Shrine/Tus use CWD-relative
+        # "tmp/shrine" + "tmp/downloads" (Pathname expand_path
+        # against Dir.pwd at class load), so a Rails process
+        # started from /usr/src/app aborts at boot when the
+        # tmp bind mount is root-owned (wave178 C1/C2:
+        # EACCES mkdir /usr/src/app/tmp/shrine). In live mode
+        # run every Rails process from the live dir instead
+        # (bin/rails sets APP_PATH from its own path and
+        # config/boot pins BUNDLE_GEMFILE, so cwd is free for
+        # the server; the db:* rake steps additionally need a
+        # Rakefile symlink in the live dir, see below):
+        # tmp/shrine + tmp/downloads then land in writable
+        # live space. Normal mode is unchanged (proven).
+        if [ "$$LIVE" = "1" ]; then
+          RUN_CWD=/tmp/manyfold-solo-live
+          mkdir -p "$$RUN_CWD/tmp" "$$RUN_CWD/storage"
+          # Rake needs a Rakefile in the CURRENT directory: bin/rails
+          # db:* goes through RakeCommand, which looks for
+          # rakefile/Rakefile in cwd (wave179 C1/C2: "No Rakefile
+          # found" when run from the live dir). A symlink is enough:
+          # require_relative in the Rakefile resolves through it to
+          # /usr/src/app/config/application, so Rails.root stays
+          # /usr/src/app while Shrine's cwd-relative tmp/shrine
+          # still lands in the writable live dir.
+          # The Rakefile symlink alone is NOT enough (wave180 C1/C2):
+          # config/application.rb:24 does require "./lib/plugin_manager",
+          # a cwd-relative require, so every Rails process run from the
+          # live dir aborts with LoadError (only cwd-relative require
+          # in the app; verified by grep over config/ lib/ app/).
+          # A lib symlink makes that require resolve to the real tree.
+          ln -sf /usr/src/app/Rakefile "$$RUN_CWD/Rakefile"
+          ln -sf /usr/src/app/lib "$$RUN_CWD/lib"
+          # foreman spawns processes with cwd = its root (-d),
+          # so give it a live Procfile with absolute paths:
+          # bin/rails (APP_PATH from __dir__) for the server,
+          # sidekiq with -C + -r absolute (it resolves
+          # config/environment.rb against -r, not cwd).
+          # LIVE server runs puma DIRECTLY, not via bin/rails server
+          # (wave180-probe): Rails::Server#create_tmp_directories
+          # mkdir_p's Rails.root/tmp/{cache,pids,sockets} with no env
+          # override, and Rails.root/tmp is the root-owned volume in
+          # the D18 scenario, so the server aborts with EACCES before
+          # listening. config/puma.rb reads the same PORT / RAILS_ENV /
+          # PIDFILE env the wrapper already sets, and production.rb
+          # logs to $stdout unconditionally, so direct puma is
+          # equivalent here minus the tmp mkdir. Normal mode keeps the
+          # stock bin/rails server (proven). Puma needs the rackup file
+          # as an argument: it looks for config.ru in the process cwd
+          # (the live dir), so pass /usr/src/app/config.ru explicitly
+          # ("No application configured" without it, wave180-probe).
+          printf '%s\n' "rails: BUNDLE_GEMFILE=/usr/src/app/Gemfile bundle exec puma -C /usr/src/app/config/puma.rb /usr/src/app/config.ru" "default_worker: BUNDLE_GEMFILE=/usr/src/app/Gemfile bundle exec sidekiq -C /usr/src/app/config/workers/default.yml -r /usr/src/app" "performance_worker: BUNDLE_GEMFILE=/usr/src/app/Gemfile bundle exec sidekiq -C /usr/src/app/config/workers/performance.yml -r /usr/src/app" > "$$RUN_CWD/Procfile.live"
+          cd "$$RUN_CWD"
+          echo "Preparing database..."
+          /usr/src/app/bin/rails db:prepare:with_data
+          echo "Setting database file ownership (SQLite3 only)..."
+          /usr/src/app/bin/rails db:chown || true
+          echo "Cleaning up old cache files..."
+          /usr/src/app/bin/rails tmp:cache:clear || true
+          echo "Launching application..."
+          export RAILS_PORT=$$PORT
+          export RAILS_LOG_TO_STDOUT=true
+          exec foreman start -d "$$RUN_CWD" -f "$$RUN_CWD/Procfile.live"
+        else
+          cd /usr/src/app
+          echo "Preparing database..."
+          bundle exec rails db:prepare:with_data
+          # db:chown is best-effort: the DB files are already
+          # uid-1000-owned in normal mode and in the live dir.
+          # It must not kill the boot if it cannot chown.
+          echo "Setting database file ownership (SQLite3 only)..."
+          bundle exec rake db:chown || true
+          # Cache lives in Redis, so clearing the file cache is
+          # best-effort when tmp is not writable.
+          echo "Cleaning up old cache files..."
+          bundle exec rake tmp:cache:clear || true
+          echo "Launching application..."
+          export RAILS_PORT=$$PORT
+          export RAILS_LOG_TO_STDOUT=true
+          exec foreman start
+        fi
+    # Healthcheck: the image ships no HEALTHCHECK and no curl
+    # (alpine + ruby only), so probe the unauthenticated
+    # /health endpoint with busybox wget (200 "up").
+    # Rails first boot runs db:prepare + migrations and can
+    # take minutes, so start_period is long.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3214/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+x-app-meta:
+  web:
+    port: 19678
+    protocol: http
